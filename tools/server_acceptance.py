@@ -71,6 +71,15 @@ def topology(ids, root=CPU_SYS, proc="/proc/cpuinfo"):
     return result
 
 
+def sensor_device(chip):
+    link = chip / "device"
+    if link.exists():
+        return link.resolve()
+    # Some hwmon layouts provide only the class symlink into the PCI device.
+    return next((d for d in chip.resolve().parents
+                 if re.fullmatch(r"[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", d.name)), chip)
+
+
 def cpu_probes(topo, overrides, hwmon=HWMON, nodes=NODE_SYS):
     packages = {row[0] for row in topo.values() if row[0] is not None}
     groups = []
@@ -78,8 +87,8 @@ def cpu_probes(topo, overrides, hwmon=HWMON, nodes=NODE_SYS):
         driver = text(chip / "name")
         if driver not in ("k10temp", "coretemp", "zenpower", "cpu_thermal"):
             continue
-        device = (chip / "device").resolve()
-        key = device.name if (chip / "device").exists() else chip.name
+        device = sensor_device(chip)
+        key = device.name
         channels = [(sensor, text(sensor.with_name(sensor.name.replace("_input", "_label")),
                                   sensor.name.split("_")[0]))
                     for sensor in sorted(chip.glob("temp*_input"))]
@@ -236,7 +245,24 @@ class CpuView:
             put(y,x+half+2,clipped(f"{name}  {label} {degrees(temp)}",half), 3, True)
             put(y+1,x,spark(a,100,half),2)
             put(y+1,x+half+2,spark(b,100,half),3)
-        return 2 + visible * 2 + 1
+        y = 2 + visible * 2
+        unknown = {}
+        for reading in self.temps:
+            if reading[0] is None:
+                unknown.setdefault(reading[1], []).append(reading)
+        for key, readings in unknown.items():
+            if y >= h-10:
+                break
+            label, value = package_reading(readings)
+            put(y,x,f"未定位探头  {key}   {label} {degrees(value)}",3)
+            y += 1
+        if not self.temps:
+            put(y,x,"未发现 CPU 温度探头。可运行 --diagnose-sensors 检查。",3)
+            y += 1
+        elif all(r[3] is None for r in self.temps):
+            put(y,x,"已发现探头，但本次读取无有效温度。",3)
+            y += 1
+        return y + 1
 
     def rows(self, inv, freq):
         if not self.packages:
@@ -346,16 +372,26 @@ def cpu_inventory():
 
 
 def dimm_inventory():
-    dump = output(["dmidecode", "-t", "memory"])
-    if not dump and os.geteuid() != 0:
-        dump = output(["sudo", "-n", "dmidecode", "-t", "memory"])
+    exe = shutil.which("dmidecode")
+    if not exe and os.access("/usr/sbin/dmidecode", os.X_OK):
+        exe = "/usr/sbin/dmidecode"
+    dump = output([exe, "-t", "memory"]) if exe else ""
+    if exe and "Memory Device" not in dump and os.geteuid() != 0:
+        dump = output(["sudo", "-n", exe, "-t", "memory"])
+    if not exe:
+        hint = "安装内存读取工具：sudo apt install dmidecode"
+    elif not dump and os.geteuid() != 0:
+        hint = "请退出面板，在同一 SSH 终端运行 sudo -v，再打开面板。用 sudo dmidecode -t 17 核对。"
+    else:
+        hint = "固件数据中未读到 DIMM 记录。请检查 sudo dmidecode -t 17 的输出。"
+
     devices, arrays = [], []
     for block in re.split(r"(?m)^Handle ", dump):
         if re.search(r"(?m)^Memory Device\s*$", block):
             devices.append(fields(block))
         elif re.search(r"(?m)^Physical Memory Array\s*$", block):
             arrays.append(fields(block))
-    return {"slots": devices, "arrays": arrays}
+    return {"slots": devices, "arrays": arrays, "hint": hint if not devices else ""}
 
 
 def network_stats(iface):
@@ -542,6 +578,7 @@ class Run:
         self.proc = self.log = None
         self.status = "监控中"
         self.detail = ""
+        self.throughput = {}
         self.kind = ""
         self.started = 0
         self.rss = None
@@ -556,7 +593,7 @@ class Run:
                     prefix=time.strftime("%Y%m%d-%H%M%S-")+kind+"-",delete=False)
         self.log = Path(self.handle.name)
         self.meta = dict(metadata, kind=kind, command=cmd, host=socket.gethostname(),
-                         start=time.strftime("%Y-%m-%dT%H:%M:%S%z"), version="2.2")
+                         start=time.strftime("%Y-%m-%dT%H:%M:%S%z"), version="2.3")
         try:
             self.proc = subprocess.Popen(cmd,stdout=self.handle,stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL,start_new_session=True,env=ENV)
@@ -612,6 +649,16 @@ class Run:
         self.status = self.title+" · "+verdict
         self.detail = verdict_detail
         self.detail = self.detail or verdict
+        if self.kind in ("tx", "rx"):
+            key = (self.meta["interface"], self.kind)
+            if not interrupted and rc == 0 and "接收端_Gbps" in metrics:
+                self.throughput[key] = f"接收端平均 {metrics['接收端_Gbps']:.4f} Gb/s · {verdict}"
+            else:
+                self.throughput[key] = f"{verdict} · 无有效带宽"
+                if not interrupted and "connection refused" in body.lower():
+                    port = self.meta["port"]
+                    self.detail = f"{self.meta['peer']}:{port} 拒绝连接。请检查对端 iperf3 -s -p {port} 是否监听，以及端口访问规则。"
+
         report = dict(self.meta, elapsed_seconds=round(time.monotonic()-self.started,1),
                       end=time.strftime("%Y-%m-%dT%H:%M:%S%z"),exit_code=rc,result=verdict,
                       metrics=metrics,interface_counter_delta=delta,edac_start=self.edac_before or None,
@@ -681,8 +728,7 @@ def ram_rows(inv, info):
     rows=[(f"系统可见 {gib('MemTotal')} GiB   当前可用 {gib('MemAvailable')} GiB",1),
           (f"空闲 {gib('MemFree')}   缓存 {gib('Cached')}   缓冲 {gib('Buffers')}   Swap 可用 {gib('SwapFree')} GiB",0)]
     if not slots:
-        rows.extend([("DIMM 信息不可用。Ubuntu 安装 dmidecode 后，",3),
-                     ("在同一终端执行 sudo -v，再按 R 重新读取。",3)])
+        rows.append((inv.get("hint") or "无法读取 DIMM 资料，请检查 sudo dmidecode -t 17。",3))
     else:
         rows.append((f"固件报告 {len(slots)} 个槽位，其中 {len(present)} 个报告了有效容量",1))
     for array in inv["arrays"]:
@@ -736,6 +782,7 @@ def prepare(idx, args, iface, inventory, available, requested_gib):
         if kind=="ping":
             cmd=["ping","-n","-I",iface,"-c",str(args.seconds),"-w",str(args.seconds+2),str(args.peer)]
         else:
+            meta["port"] = args.port
             cmd=["iperf3","-4","-c",str(args.peer),"-B",src,"-p",str(args.port),"-P",str(args.streams),
                  "--connect-timeout","3000","-t",str(args.seconds),"-J"]
             if kind=="rx":
@@ -926,8 +973,8 @@ def screen(win,args,test):
                         target=0
                 plot(x+half+2,2,"测试进程",numeric("rss"," MiB"),"rss",max(target,1),2)
             else:
-                plot(x,2,"接收",pretty_rate(latest("rx")),"rx",scale,1)
-                plot(x+half+2,2,"发送",pretty_rate(latest("tx")),"tx",scale,4)
+                plot(x,2,"网口总接收",pretty_rate(latest("rx")),"rx",scale,1)
+                plot(x+half+2,2,"网口总发送",pretty_rate(latest("tx")),"tx",scale,4)
             if selected==0:
                 plot(x,body,"内存",f"{(total-avail)/1048576:.1f}/{total/1048576:.1f} GiB","mem",100,1)
                 plot(x+half+2,body,"网口接收",pretty_rate(latest("rx")),"rx",scale,4)
@@ -940,6 +987,15 @@ def screen(win,args,test):
                     rows.insert(0,(f"测试目标 {target/1024:.2f} GiB   最大工作进程匿名 RSS 峰值 {test.peak:.0f} MiB" if test.kind=="ram" else f"下次测试目标 {target/1024:.2f} GiB",2))
                 else:
                     rows=net_rows(port,iface,args.peer,stats)
+                    kind = KINDS[selected]
+                    if kind == "ping":
+                        rows.insert(0,("Ping 连通测试  ·  查看 RTT 和丢包率",1))
+                    else:
+                        outcome = test.throughput.get((iface,kind), "尚未测量")
+                        if test.proc and test.kind == kind and test.meta["interface"] == iface:
+                            outcome = "进行中，结束后统计接收端平均吞吐"
+                        rows.insert(0,(f"本次会话 · {ACTIONS[selected]}  {args.peer or NA}:{args.port}   {outcome}",2))
+
                 # Wrap using actual terminal cell widths so long model numbers remain readable.
                 wrapped=[]
                 for line,color in rows:
@@ -1049,8 +1105,24 @@ def sensor_socket(value):
     return key, int(pkg)
 
 
+def diagnose_sensors(overrides):
+    ticks = cpustat()
+    topo = topology({int(k[3:]) for k in ticks if k != "cpu"})
+    packages = sorted({p for p, _, _ in topo.values() if p is not None})
+    print("Linux CPU 插槽:", packages)
+    probes = cpu_probes(topo, overrides)
+    for chip in sorted(HWMON.glob("hwmon*")):
+        device = sensor_device(chip)
+        print(f"{chip.name}  {text(chip/'name', NA)}  {device.name}  "
+              f"numa={text(device/'numa_node', NA)}  local_cpulist={text(device/'local_cpulist', NA)}")
+    if not probes:
+        print("没有发现支持的 CPU 温度探头。AMD 可先检查 k10temp 驱动和 sensors 输出。")
+    for pkg, key, label, value, method in thermal_sample(probes):
+        print(f"{key}  {label}  {degrees(value)}  插槽={pkg if pkg is not None else '未知'}  {method}")
+
+
 def main():
-    p=argparse.ArgumentParser(description="Ubuntu 硬件测试台 2.2")
+    p=argparse.ArgumentParser(description="Ubuntu 硬件测试台 2.3")
     p.add_argument("--seconds",type=int,default=60)
     p.add_argument("--iface",choices=interfaces())
     p.add_argument("--peer",type=ipaddress.IPv4Address)
@@ -1060,7 +1132,11 @@ def main():
     p.add_argument("--min-gbps",type=float,help="每个方向接收端带宽验收下限，省略仅记录实测值")
     p.add_argument("--sensor-socket", action="append", type=sensor_socket, default=[],
                    metavar="DEVICE=SOCKET", help="按已核实的硬件对应关系指定探头插槽，可重复")
+    p.add_argument("--diagnose-sensors",action="store_true",help="打印温度探头、设备归属及原始标签后退出")
     args=p.parse_args()
+    if args.diagnose_sensors:
+        diagnose_sensors(dict(args.sensor_socket))
+        return
     if not (1<=args.seconds<=86400 and 1<=args.port<=65535 and 1<=args.streams<=64
             and math.isfinite(args.ram_gib) and args.ram_gib>=0
             and (args.min_gbps is None or math.isfinite(args.min_gbps) and args.min_gbps>0)):

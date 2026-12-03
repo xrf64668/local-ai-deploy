@@ -13,6 +13,10 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
+import termios
+import sys
+from concurrent.futures import Future
 import time
 import unicodedata
 from collections import Counter, deque
@@ -239,7 +243,7 @@ class CpuView:
             return [("没有可读取的逻辑 CPU",3)]
         p = self.packages[self.index]
         title = f"CPU {p}" if p is not None else "未知插槽"
-        rows = [(f"{title}   ← → 切换插槽   V 切换：核心 / 温度 / 规格",1)]
+        rows = [(f"{title}   ←→/HL 切插槽   V 切换：核心 / 温度 / 规格",1)]
         sensors = self.sensors(p)
         unknown = [r for r in self.temps if r[0] is None]
         if self.page == 2:
@@ -542,6 +546,7 @@ class Run:
         self.started = 0
         self.rss = None
         self.peak = 0
+        self.stop_at = None
 
     def start(self, kind, title, cmd, metadata):
         if not shutil.which(cmd[0]):
@@ -551,14 +556,14 @@ class Run:
                     prefix=time.strftime("%Y%m%d-%H%M%S-")+kind+"-",delete=False)
         self.log = Path(self.handle.name)
         self.meta = dict(metadata, kind=kind, command=cmd, host=socket.gethostname(),
-                         start=time.strftime("%Y-%m-%dT%H:%M:%S%z"), version="2.1",
-                         engine_version=output([cmd[0], "-V" if kind=="ping" else "--version"]).splitlines()[:1])
+                         start=time.strftime("%Y-%m-%dT%H:%M:%S%z"), version="2.2")
         try:
             self.proc = subprocess.Popen(cmd,stdout=self.handle,stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL,start_new_session=True,env=ENV)
         except BaseException:
             self.handle.close()
             raise
+        self.stop_at = None
         self.kind, self.title, self.started = kind,title,time.monotonic()
         self.status, self.detail, self.peak, self.rss = title+" · 运行中","",0,None
         self.edac_before = edac_counts()
@@ -619,19 +624,35 @@ class Run:
         except OSError as exc:
             self.detail = f"报告保存失败：{exc}"
 
-    def stop(self):
-        if not self.proc:
+    def request_stop(self):
+        if self.proc and self.proc.poll() is None and self.stop_at is None:
+            self.stop_at = time.monotonic()
+            self.status = self.title + " · 正在停止"
+            self.signal_group(signal.SIGTERM)
+
+    def signal_group(self, sig):
+        try:
+            os.killpg(self.proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def poll(self):
+        if self.proc is None:
             return
-        running = self.proc.poll() is None
-        if running:
+        if self.proc.poll() is not None:
+            self.finish(self.stop_at is not None)
+        elif self.stop_at is not None and time.monotonic() - self.stop_at >= 3:
+            self.signal_group(signal.SIGKILL)
+
+    def stop(self):
+        # Final cleanup when leaving curses, including signal-triggered exits.
+        if self.proc:
+            self.request_stop()
             try:
-                os.killpg(self.proc.pid,signal.SIGTERM)
                 self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(self.proc.pid,signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        self.finish(running)
+                self.signal_group(signal.SIGKILL)
+            self.finish(self.stop_at is not None)
 
 
 ACTIONS = ("实时总览","CPU 压测","内存校验","网络连通","吞吐 · 发送","吞吐 · 接收")
@@ -723,7 +744,44 @@ def prepare(idx, args, iface, inventory, available, requested_gib):
     if kind in ("cpu","ram"):
         cmd+=["--timeout",f"{args.seconds}s","--metrics-brief"]
     meta["available_KiB_at_start"] = available
+    if not shutil.which(cmd[0]):
+        raise ValueError("缺少工具 " + cmd[0] + "，请先安装")
+    meta["engine_version"] = output([cmd[0], "-V" if kind=="ping" else "--version"]).splitlines()[:1]
     return kind,title,cmd,meta
+
+
+def read_inventory():
+    return {"cpu": cpu_inventory(), "memory": dimm_inventory()}
+
+
+def initial_data(args):
+    ports=interfaces()
+    iface=args.iface or route_info(args.peer).get("dev")
+    if iface not in ports:
+        iface=next((p for p in ports if text(SYSNET/p/"operstate")=="up"),next(iter(ports),"lo"))
+    inventory=read_inventory()
+    port=port_info(iface,args.peer)
+    ticks=cpustat()
+    cpu = CpuView(ticks, dict(args.sensor_socket))
+    return iface, inventory, port, ticks, cpu
+
+
+def refreshed_data(iface, args):
+    ticks = cpustat()
+    return read_inventory(), port_info(iface,args.peer), CpuView(ticks,dict(args.sensor_socket))
+
+
+def background(fn, *args):
+    # Only read-only prechecks run here. Child tests are launched on the UI
+    # thread after it accepts the result, so cancellation cannot start a test.
+    future = Future()
+    def work():
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:
+            future.set_exception(exc)
+    threading.Thread(target=work, daemon=True).start()
+    return future
 
 
 def screen(win,args,test):
@@ -732,7 +790,7 @@ def screen(win,args,test):
     except curses.error:
         pass
     win.keypad(True)
-    win.timeout(250)
+    win.timeout(100)
     colors={0:0}
     if curses.has_colors():
         curses.start_color()
@@ -752,14 +810,21 @@ def screen(win,args,test):
             except curses.error:
                 pass
 
-    ports=interfaces()
-    iface=args.iface or route_info(args.peer).get("dev")
-    if iface not in ports:
-        iface=next((p for p in ports if text(SYSNET/p/"operstate")=="up"),next(iter(ports),"lo"))
-    inventory={"cpu":cpu_inventory(),"memory":dimm_inventory()}
-    port=port_info(iface,args.peer)
-    ticks=cpustat()
-    cpu = CpuView(ticks, dict(args.sensor_socket))
+    loading = background(initial_data, args)
+    boot_message = "正在读取 CPU、内存和网口资料…   Q 退出"
+    while not loading.done():
+        win.erase()
+        put(1,1,boot_message,1)
+        win.refresh()
+        key = win.getch()
+        if key in (ord("q"),ord("Q"),27):
+            return
+        if key in (10,13,curses.KEY_ENTER,ord("s"),ord("S"),19):
+            boot_message = "初始化中，当前没有测试。主界面出现后选中项目，再按 Enter。"
+    iface, inventory, port, ticks, cpu = loading.result()
+    pending = None
+    operation = ""
+    next_iface = iface
     stats=network_stats(iface)
     samples={key:deque(maxlen=60) for key in ("cpu","mem","temp","rx","tx","rss")}
     last=time.monotonic()
@@ -771,8 +836,32 @@ def screen(win,args,test):
     message=""
     info=fields(text("/proc/meminfo"))
     while True:
-        if test.proc and test.proc.poll() is not None:
-            test.finish()
+        test.poll()
+        if pending is not None and pending.done():
+            try:
+                result = pending.result()
+                if operation == "启动":
+                    test.start(*result)
+                    samples["rss"].clear()
+                    message = ""
+                elif operation == "刷新":
+                    inventory, port, fresh_cpu = result
+                    fresh_cpu.page = cpu.page
+                    if cpu.packages and cpu.packages[cpu.index] in fresh_cpu.packages:
+                        fresh_cpu.index = fresh_cpu.packages.index(cpu.packages[cpu.index])
+                    cpu = fresh_cpu
+                    message = "硬件资料已刷新"
+                elif operation == "网口":
+                    iface, port = next_iface, result
+                    stats = network_stats(iface)
+                    samples["rx"].clear()
+                    samples["tx"].clear()
+                    last, ticks = time.monotonic(), cpustat()
+                    message = "当前网口 " + iface
+            except (OSError, ValueError) as exc:
+                message = str(exc)
+            pending = None
+            operation = ""
         now=time.monotonic()
         if now-last>=1:
             updated=cpustat()
@@ -863,50 +952,76 @@ def screen(win,args,test):
                 for i,(line,color) in enumerate(wrapped[scroll:scroll+count]):
                     put(body+i,x,line,color)
                 put(h-5,x,f"资料 {scroll+1}–{min(scroll+count,len(wrapped))}/{len(wrapped)}   PgUp/PgDn 翻页",1)
-            remain=f"   剩余 {max(0,args.seconds-int(now-test.started))}s" if test.proc else ""
+            remain=f"   剩余 {max(0,args.seconds-int(now-test.started))}s" if test.proc and test.stop_at is None else ""
             put(h-4,1,"任务  "+test.status+remain,2,True)
             put(h-3,1,message or test.detail or (test.log.name if test.log else "选择测试查看硬件信息，回车开始"),3)
-            put(h-2,1,"↑↓ 选项   Enter 开始   [ ] 内存容量   R 刷新资料   Tab 网口")
-            put(h-1,1,"S 停止   Q 退出   0 总览   1–5 启动对应测试",1)
+            put(h-2,1,"↑↓/JK 选择   Enter 开始   N/P 翻页   [ ] 内存容量   Tab 网口")
+            put(h-1,1,"S 停止   Q 退出   R 刷新   0 总览   1–5 开测",1)
         win.refresh()
         key=win.getch()
+        aliases = {"j":curses.KEY_DOWN, "k":curses.KEY_UP, "h":curses.KEY_LEFT,
+                   "l":curses.KEY_RIGHT, "n":curses.KEY_NPAGE, "p":curses.KEY_PPAGE}
+        if 0 <= key < 128:
+            key = aliases.get(chr(key).lower(), key)
         if key in (ord("q"),ord("Q"),27):
             return
-        if key in (ord("s"),ord("S")):
-            test.stop()
-            message=""
+        if key in (ord("s"),ord("S"),19):
+            if operation == "启动" and pending is not None:
+                operation = "已取消"
+                message = "已取消启动"
+            elif test.proc:
+                test.request_stop()
+                message = ""
+            else:
+                message = "当前没有运行中的测试"
+        elif key == 17:
+            win.clearok(True)
+            message = "已恢复终端显示"
         elif key in (curses.KEY_UP,curses.KEY_DOWN):
+            message="" if pending is None else message
             selected=(selected+(1 if key==curses.KEY_DOWN else -1))%len(ACTIONS)
             scroll=0
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT,ord("v"),ord("V")) and selected != 1:
+            message = "切换插槽或温度视图请先用上下键选中 CPU 压测"
         elif selected == 1 and key in (curses.KEY_LEFT, curses.KEY_RIGHT) and cpu.packages:
             cpu.index = (cpu.index + (1 if key == curses.KEY_RIGHT else -1)) % len(cpu.packages)
+            message = f"当前插槽 {cpu.packages[cpu.index]}"
             scroll = 0
         elif selected == 1 and key in (ord("v"),ord("V")):
             cpu.page = (cpu.page + 1) % 3
+            message = ("核心利用率","温度探头","处理器规格")[cpu.page]
             scroll = 0
         elif key in (curses.KEY_PPAGE,curses.KEY_NPAGE):
-            scroll=max(0,scroll+(1 if key==curses.KEY_NPAGE else -1)*max(1,count if selected and h>=22 and w>=78 else 1))
+            if selected and h>=22 and w>=78:
+                prev = scroll
+                step = count if key == curses.KEY_NPAGE else -count
+                scroll = max(0, min(scroll + step, len(wrapped) - count))
+                message = ("已到页面边界" if scroll == prev else f"当前从第 {scroll+1} 行显示")
+            else:
+                message = "请选择具体测试项目后翻页"
         elif key==ord("0"):
             selected=scroll=0
+            message = "实时总览"
         elif key in (ord("r"),ord("R")):
-            inventory={"cpu":cpu_inventory(),"memory":dimm_inventory()}
-            port=port_info(iface,args.peer)
-            cpu.refresh(cpustat())
-            message="已刷新硬件信息"
-        elif key in (ord("["),ord("]")) and not test.proc:
+            if pending is None:
+                pending = background(refreshed_data, iface, args)
+                operation = "刷新"
+            message = f"正在处理：{operation}"
+        elif (key in (ord("["),ord("]"),9)) and (test.proc or pending is not None):
+            message = "测试期间已锁定网口和容量，S 可停止" if test.proc else f"请等待当前操作：{operation}"
+        elif key in (ord("["),ord("]")):
             options=sorted(set(sizes+[requested]))
             requested=options[(options.index(requested)+(1 if key==ord("]") else -1))%len(options)]
             message="已调整下次内存校验容量"
         elif key==9 and not test.proc:
             ports=interfaces() or ["lo"]
-            iface=ports[(ports.index(iface)+1)%len(ports)] if iface in ports else ports[0]
-            port=port_info(iface,args.peer)
-            stats=network_stats(iface)
-            samples["tx"].clear()
-            samples["rx"].clear()
-            last=time.monotonic()
-            ticks=cpustat()
-            message=""
+            next_iface=ports[(ports.index(iface)+1)%len(ports)] if iface in ports else ports[0]
+            if next_iface == iface:
+                message = f"只有一个可选网口：{iface}"
+            else:
+                operation = "网口"
+                pending = background(port_info, next_iface, args.peer)
+                message = "正在读取网口 " + next_iface
         elif key in (10,13,curses.KEY_ENTER) or key in range(ord("1"),ord("6")):
             if h<22 or w<78:
                 continue
@@ -914,18 +1029,17 @@ def screen(win,args,test):
                 selected=key-ord("0")
                 scroll=0
             if selected==0:
-                test.stop()
-                message=""
+                message = "实时总览。请用 ↓ 选择测试项目，再按 Enter；S 停止当前任务"
             elif test.proc:
                 message="已有测试运行，按 S 停止后再启动"
+            elif pending is not None:
+                message = f"请等待当前操作：{operation}"
             else:
-                try:
-                    run_args=prepare(selected,args,iface,inventory,avail,requested)
-                    test.start(*run_args)
-                    samples["rss"].clear()
-                    message=""
-                except (OSError,ValueError) as exc:
-                    message=str(exc)
+                operation = "启动"
+                pending = background(prepare,selected,args,iface,inventory,avail,requested)
+                message = f"正在准备{ACTIONS[selected]}，S 可取消"
+        elif key not in (-1,curses.KEY_RESIZE):
+            message = "未识别的按键，请参照底部快捷键"
 
 
 def sensor_socket(value):
@@ -936,7 +1050,7 @@ def sensor_socket(value):
 
 
 def main():
-    p=argparse.ArgumentParser(description="Ubuntu 硬件测试台 2.1")
+    p=argparse.ArgumentParser(description="Ubuntu 硬件测试台 2.2")
     p.add_argument("--seconds",type=int,default=60)
     p.add_argument("--iface",choices=interfaces())
     p.add_argument("--peer",type=ipaddress.IPv4Address)
@@ -956,12 +1070,22 @@ def main():
     for sig in (signal.SIGHUP,signal.SIGTERM):
         signal.signal(sig,terminate)
     run=Run()
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        p.exit(2, "需要交互式终端，请在 SSH 登录后运行，或使用 ssh -t。\n")
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    mode = termios.tcgetattr(fd)
+    mode[0] &= ~termios.IXON
     try:
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
         curses.wrapper(screen,args,run)
     except KeyboardInterrupt:
         pass
     finally:
-        run.stop()
+        try:
+            termios.tcsetattr(fd,termios.TCSANOW,original)
+        finally:
+            run.stop()
 
 
 if __name__=="__main__":
